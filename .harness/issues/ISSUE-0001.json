@@ -2,7 +2,7 @@
   "issue_id": "0001",
   "title": "new_product: Larkspur Pantry v1",
   "body": "Order: larkspur-order-1\nRun: 01a28ffb-6b06-74ba-b4b8-21ab8afa3bc4\n\nSummary:\nRun Larkspur Pantry\u2019s box desk from ticket intake through customer reply, kitchen updates, approvals and refund settlement. Use Europe/Dublin for operational dates and integer euro cents for payment tools. Build and test on practice; process acceptance deliveries on live with the app token.\n\nRules count: 20\nDelivery kinds: ticket.created, schedule.packing_report, approval.decided, refund.settled\n",
-  "status": "open",
+  "status": "implemented",
   "labels": [
     "new_product",
     "v1"
