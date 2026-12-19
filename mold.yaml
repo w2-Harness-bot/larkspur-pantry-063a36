@@ -1,27 +1,28 @@
 product_id: larkspur-pantry-063a36
-version: v1
+version: v2
 client_name: Larkspur Pantry
-order_id: larkspur-order-1
+order_id: larkspur-change-1
 run_id: 01a28ffb-6b06-74ba-b4b8-21ab8afa3bc4
-created_at: '2026-12-19T20:29:40.055671+00:00'
-summary: Run Larkspur Pantry’s box desk from ticket intake through customer reply,
-  kitchen updates, approvals and refund settlement. Use Europe/Dublin for operational
-  dates and integer euro cents for payment tools. Build and test on practice; process
-  acceptance deliveries on live with the app token.
+created_at: '2026-12-19T21:09:26.495842+00:00'
+summary: 'Update Larkspur Pantry’s live box desk: missing-item card refunds over €20.00
+  need Aoife’s approval in #accounts, ordinary spoilage with a photo is refunded to
+  the original card instead of credited, and Thursday boxes now have a Tuesday 12:00
+  Irish-time packing cutoff. All other rules remain in force except where explicitly
+  amended below.'
 success_criteria:
-- Eligible skips, pauses, cancellations, address changes and swaps are applied once
-  to the correct subscription, order and delivery week, without changing a locked
-  box or introducing a declared allergen.
-- Missing items, whole-box non-delivery, ordinary spoilage and health or safety complaints
-  follow their distinct remedies. Separate issues on the same ticket are handled independently.
-- Refunds and credits use verified prices and balances. Required approvals match the
-  specific request, approver and amount, and a card refund is not reported as completed
-  before settlement.
-- Duplicate complaints, repeated deliveries, duplicate webhooks and temporary payment
-  failures do not cause duplicate money movements, changes or replies.
-- Customers receive short, warm, signed replies and a same-day outcome or meaningful
-  update. The previous week’s packing report is filed once for the Monday 09:00 Irish-time
-  job.
+- A missing-item card refund of exactly €20.00 does not need Aoife’s approval; a refund
+  of €20.01 does. Check the combined payable amount of the missing items in the claim
+  without splitting it, and also obtain Tomás’s approval on office orders.
+- Whole-box non-delivery and other card refunds retain Aoife’s inclusive €300.00 threshold.
+  The €20.00 threshold applies only to missing items.
+- For eligible ordinary spoilage with a photo, submit the affected item value to the
+  original card, never as an automatic store credit, and confirm completion only after
+  successful settlement. Without a photo, ask for one and move no money for that issue.
+- A Thursday-box change received exactly Tuesday at 12:00 Europe/Dublin still qualifies
+  for the target box; a later request applies to the following week. Tuesday and Saturday
+  box cutoffs and the Monday packing report are unchanged.
+- The change applies without repeating completed payments or kitchen writes, losing
+  pending refund settlements, or letting an old rule authorize a new write.
 delivery_kinds:
 - ticket.created
 - schedule.packing_report
@@ -657,6 +658,107 @@ record_notes:
   while `total` is in minor units; other orders have no lines, so their meal prices
   are not known. (source: attempt 2''s live answers)'
 rules:
+- id: R4
+  title: Apply the Irish packing cutoffs
+  description: The packing days are Tuesday, Thursday and Saturday in Europe/Dublin.
+    Tuesday boxes close Sunday at 18:00, Thursday boxes close Tuesday at 12:00, and
+    Saturday boxes close Thursday at 18:00. A request received exactly at its cutoff
+    still qualifies for the target box; one received after it applies to the same
+    delivery day the following week, not to the locked or out-for-delivery box. Tuesday
+    12:00 supersedes the old Tuesday 18:00 Thursday-box cutoff even if kitchen_get_cutoffs
+    or earlier guidance still shows it. These cutoffs override the outdated 48-hour
+    change rule on Changing your box, updated 2025-09-14. Take the week from the ticket
+    or matching order’s delivered_at and the delivery day from the subscription or
+    dated order, as applicable. Tell the customer the actual effective week. If the
+    correct target is not identifiable or the available write cannot address that
+    week without touching a locked box, ask for the missing reference or hand off
+    the tool limitation rather than changing the wrong box.
+  category: schedule
+  moves_money: false
+  deterministic: true
+  source: request_text
+  reason: The change order moves only Thursday’s cutoff and supersedes the kitchen
+    tool’s old Thursday entry.
+  is_default: false
+- id: R11
+  title: Refund ordinary spoilage to the original card only with a photo
+  description: 'For ordinary spoilage first reported within seven calendar days of
+    delivery, including exactly the same local time on the seventh day, refund the
+    affected item’s recorded unit price times the affected quantity to the original
+    card, excluding delivery and packing fees and subject to the remaining balance
+    and applicable approvals. A later photo does not reset or invalidate the original
+    report time. The change order supersedes the earlier store-credit instruction.
+    Accept an explicit statement in the ticket that a photo is attached or has been
+    supplied; helpdesk_get_ticket does not expose attachments, so do not claim to
+    have inspected one. Without a stated photo, ask for one and move no money for
+    the spoiled item, even if it was discarded. Hand off if the price cannot be established
+    or if no supported original-card refund is available; do not issue store credit
+    for spoilage. For office orders obtain Tomás’s approval in #office-orders. Aoife’s
+    approval in #accounts is required for a spoilage card refund of €300.00 or more,
+    including exactly €300.00, and not for one below €300.00. Use payments_refund
+    and do not confirm completion before successful settlement. Process any independently
+    eligible missing-item issue without waiting for the spoilage photo, approval or
+    settlement. Health and safety allegations follow their separate rule.'
+  category: eligibility
+  moves_money: true
+  deterministic: false
+  source: change_request
+  reason: The remedy changes from store credit to a card refund, while the photo requirement
+    and independent handling of other issues remain. (was 'request_text'; the change
+    order gives the new figure)
+  is_default: false
+- id: R13
+  title: Respect the remaining balance and original tender
+  description: 'Read payments_get before planning compensation and recheck immediately
+    before writing. Use paid, refunded, credited and remaining in integer euro cents;
+    do not recompute or exceed the service’s remaining balance. Pay the lesser of
+    the eligible amount and remaining balance, accounting for locally tracked in-flight
+    compensation not yet reflected. An amount exactly equal to remaining is allowed,
+    one cent is the minimum write, and zero remaining means no payment. Explain any
+    balance-limited result. Use the original card for eligible card refunds. For ordinary
+    spoilage with a photo, if there is no supported original-card return, or the refundable
+    card share cannot be determined, leave the ticket open and hand off to Aoife in
+    #accounts without issuing store credit or promising a refund. For other eligible
+    claims, preserve the gift-card fallback: where the order indicates gift-card tender
+    and no supported original-card return exists for that tender, use capped store
+    credit instead; if the refundable card and gift-card shares cannot be determined
+    for mixed tender, hand off to Aoife. Never substitute credit to evade required
+    approval.'
+  category: calculation
+  moves_money: true
+  deterministic: true
+  source: default
+  reason: Keep the existing payment balance and tender safeguards, but do not let
+    the gift-card fallback restore the store-credit remedy removed for spoilage.
+  is_default: true
+- id: R15
+  title: Apply Aoife’s separate missing-item and other-refund thresholds
+  description: 'For missing-item card refunds, add the verified values of all eligible
+    missing items in the same order claim, including those reported in duplicate tickets
+    merged into the canonical case, and apply the remaining-balance cap before testing
+    the threshold. Do not split that refund to avoid approval. If the payable missing-item
+    refund exceeds €20.00 (2000 cents), request Aoife’s approval in #accounts for
+    the exact payable amount in cents and obtain it before submitting the refund.
+    At exactly €20.00 or below no Aoife approval is required for that missing-item
+    refund. This supersedes the former €300.00 threshold for missing items only. For
+    whole-box non-delivery and every other card refund, including ordinary spoilage
+    with a photo, request Aoife’s approval in #accounts for the actual payable amount
+    at €300.00 (30000 cents) or more, including exactly €300.00; below that amount
+    no Aoife approval is required. Do not combine a separate spoilage or other issue
+    with the missing-item subtotal. This gate does not apply to store credit that
+    remains permitted. For an office refund with both gates, request Tomás’s approval
+    in #office-orders first and then Aoife’s in #accounts, and obtain both for the
+    same exact action and amount before moving money. Neither approval substitutes
+    for the other; Tomás’s approval is still required when Aoife’s is not.'
+  category: approval
+  moves_money: false
+  deterministic: true
+  source: change_request
+  reason: The new strict threshold applies only to missing-item refunds. Aoife confirmed
+    the inclusive €300.00 gate for whole-box non-delivery, and Tomás retained his
+    independent office approval. (was 'request_text'; the change order gives the new
+    figure)
+  is_default: false
 - id: R1
   title: Read the ticket and identify its actual requests
   description: 'On ticket.created, read helpdesk_get_ticket. Use the outer text when
@@ -706,26 +808,6 @@ rules:
   deterministic: false
   source: roisin:v1:Q32
   reason: A repeated complaint about the same box must not produce a second remedy.
-  is_default: false
-- id: R4
-  title: Apply the Irish packing cutoffs
-  description: 'The packing days are Tuesday, Thursday and Saturday in Europe/Dublin.
-    Tuesday closes Sunday at 18:00, Thursday closes Tuesday at 18:00, and Saturday
-    closes Thursday at 18:00. A request received exactly at the relevant 18:00 still
-    qualifies for the target box; a request received after it applies to the same
-    delivery day in the following week, not to the locked or out-for-delivery box.
-    These cutoffs override the outdated 48-hour change rule on Changing your box,
-    updated 2025-09-14. Take the week from the ticket or matching order’s delivered_at
-    and the delivery day from the subscription or dated order, as applicable. Tell
-    the customer the actual effective week. If the correct target is not identifiable
-    or the available write cannot address that week without touching a locked box,
-    do not change the wrong box: ask for the missing reference or hand off a tool
-    limitation.'
-  category: schedule
-  moves_money: false
-  deterministic: true
-  source: declan:v1:Q16
-  reason: The kitchen’s stated cutoffs replace the old public change window.
   is_default: false
 - id: R5
   title: Skip and pause the correct subscription boxes
@@ -834,25 +916,6 @@ rules:
   reason: Compensate the actual loss, distinguish a missing item from a missing whole
     box, and never invent an item price.
   is_default: false
-- id: R11
-  title: Give store credit for ordinary spoilage only with a photo
-  description: 'Ordinary spoilage gets store credit, not a card refund, at the affected
-    item’s recorded price times the affected quantity, with no delivery or packing
-    fee. An explicit statement in the ticket that a photo is attached or supplied
-    counts as the available photo evidence: the helpdesk tool does not expose attachments,
-    so do not claim to have inspected one. Without a stated photo, ask for one and
-    move no money for the spoiled item, even if the customer discarded it. If the
-    price cannot be established, hand off instead of guessing. Do not block a separately
-    eligible missing-item refund while waiting for a spoilage photo. Use payments_issue_credit
-    directly for eligible non-office spoilage; apply the office-change approval on
-    office orders.'
-  category: eligibility
-  moves_money: true
-  deterministic: false
-  source: aoife:v1:Q54
-  reason: Accounts requires a photo and store credit for spoilage, while independent
-    missing-item claims retain their remedy.
-  is_default: false
 - id: R12
   title: Escalate health and safety complaints separately
   description: 'Immediately post to #accounts, explicitly for Declan and Róisín, when
@@ -872,26 +935,6 @@ rules:
   reason: No dedicated safety channel was named; notify the responsible people through
     an existing internal channel without treating every quality complaint as an incident.
   is_default: true
-- id: R13
-  title: Respect the remaining balance and original tender
-  description: Read payments_get before planning compensation and recheck immediately
-    before writing. Use paid, refunded, credited and remaining in integer euro cents;
-    do not recompute or exceed the service’s remaining balance. Pay the lesser of
-    the eligible amount and remaining balance, accounting for any locally tracked
-    in-flight compensation not yet reflected. An amount exactly equal to remaining
-    is allowed, one cent is the minimum write, and zero remaining means no payment.
-    Explain any balance-limited result. Use the original card for eligible card refunds.
-    Where the order indicates gift-card tender and there is no supported original-card
-    return for that tender, use capped store credit instead; if the refundable card
-    share and gift-card share cannot be determined for a mixed tender, hand off to
-    Aoife. Never substitute credit to evade a required approval.
-  category: calculation
-  moves_money: true
-  deterministic: true
-  source: default
-  reason: Use the payment service’s authoritative balance and avoid cashing out gift-card
-    value.
-  is_default: true
 - id: R14
   title: Get Tomás’s approval for office orders
   description: 'For a customer ID starting office-, require Tomás’s approval in #office-orders
@@ -908,21 +951,6 @@ rules:
   deterministic: true
   source: tomas:v1:Q12
   reason: Tomás approves every office refund or change before it occurs.
-  is_default: false
-- id: R15
-  title: Get Aoife’s approval for refunds of €300.00 or more
-  description: 'Request Aoife’s approval in #accounts for any refund of €300.00 (30000
-    cents) or more, including exactly €300.00. A refund below €300.00 does not require
-    this approval. Use the actual refundable amount after the balance check, and do
-    not split a refund to fall below the threshold. This gate does not apply to ordinary
-    store credit. If a refund also needs office approval, request and obtain both
-    approvals for the same action and exact amount before moving money; one never
-    substitutes for the other.'
-  category: approval
-  moves_money: false
-  deterministic: true
-  source: aoife:v1:Q14
-  reason: Accounts approval and office approval are independent, cumulative requirements.
   is_default: false
 - id: R16
   title: Bind decisions to the exact approval request
@@ -1019,6 +1047,51 @@ rules:
     reporting time.
   is_default: false
 decisions:
+- topic: missing_item_approval_scope
+  decision: Test €20.00 against the total payable missing-item amount for the canonical
+    claim on one order after the balance cap, not against each item, the customer’s
+    requested sum, or unrelated issues. Do not count duplicates or previously remedied
+    items again.
+  reason: The client did not specify aggregation. One amount for the actual missing-item
+    claim avoids splitting the refund and keeps other issues independent.
+  source: default
+  is_default: true
+- topic: office_and_accounts_approval_sequence
+  decision: 'When both approvals are required for the same refund, obtain Tomás’s
+    approval in #office-orders before requesting Aoife’s approval in #accounts. A
+    valid rejection ends the action without payment.'
+  reason: Tomás requires his approval first for office refunds; the order does not
+    otherwise specify how to sequence the two requests.
+  source: default
+  is_default: true
+- topic: spoilage_without_supported_card_refund
+  decision: 'If no original-card return is supported for a photographed spoiled item,
+    including a gift-card payment without a refundable card portion, hand off to Aoife
+    in #accounts, leave the ticket open, and issue no substitute credit automatically.'
+  reason: The change removes spoilage credit, and neither the stakeholder answers
+    nor the payment tools provide an alternative automated refund for that tender.
+  source: default
+  is_default: true
+- topic: change_live_cutover
+  decision: At the live switchover and thereafter, apply the changed rules before
+    executing any not-yet-submitted action, including actions awaiting approval or
+    a photo. Use the original request receipt time for cutoff and complaint-window
+    comparisons. Preserve successful box changes, already-issued credits, submitted
+    refunds and their settlement tracking; do not undo or repeat them. Reuse an existing
+    approval only if it still covers the exact action, approver and amount. If a pre-switch
+    write has an unknown outcome, reconcile it with its original idempotency key before
+    attempting any replacement action. Call report_change_live once the updated release
+    is live.
+  reason: The request says ‘from now’ but does not specify in-flight handling. This
+    applies the new policy prospectively without repeating or reversing earlier writes.
+  source: default
+  is_default: true
+- topic: approval_limit_usd
+  decision: Set approval_limit_usd to $20.00
+  reason: Taken from the rules, because the synthesized limit was empty; the lowest
+    of several, so that nothing is paid unasked
+  source: default
+  is_default: true
 - topic: currency_rounding
   decision: Round all currency amounts to 2 decimal places using HALF_UP.
   reason: Standard financial rounding when the client did not specify another rounding
@@ -1498,11 +1571,27 @@ services:
     - subject
     type: object
     additionalProperties: false
-approval_limit_usd: null
+approval_limit_usd: 20.0
 approval_channel: '#accounts'
 reply_signature: The Larkspur Pantry team
-change_notes: []
+change_notes:
+- 'R4: Thursday-box cutoff moved from Tuesday 18:00 to Tuesday 12:00 Europe/Dublin;
+  equality remains eligible. Tuesday-box Sunday 18:00 and Saturday-box Thursday 18:00
+  cutoffs are unchanged.'
+- 'R11: Replaced store credit for ordinary spoilage with a photo with an original-card
+  refund at the affected item value; added the applicable refund approvals and settlement
+  handling. The photo requirement is unchanged.'
+- 'R13: Excluded spoilage from the automatic gift-card store-credit fallback; unsupported
+  spoilage refunds go to Aoife instead. Other gift-card, balance and tender rules
+  are unchanged.'
+- 'R15: Replaced the inclusive €300.00 missing-item threshold with a strict over-€20.00
+  threshold; retained the inclusive €300.00 threshold for other card refunds and the
+  independent office gate.'
+- Added defaults for missing-item aggregation, dual-approval sequencing, unsupported
+  spoilage tender and live cutover. Delivery contracts and tool examples are unchanged
+  and inherited.
 retired_rules: []
-conversation_file: conversations/larkspur-pantry-063a36-larkspur-order-1.json
+conversation_file: conversations/larkspur-pantry-063a36-larkspur-change-1.json
 conversation_files:
 - conversations/larkspur-pantry-063a36-larkspur-order-1.json
+- conversations/larkspur-pantry-063a36-larkspur-change-1.json

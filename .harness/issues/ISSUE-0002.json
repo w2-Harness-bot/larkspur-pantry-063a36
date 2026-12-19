@@ -1,0 +1,15 @@
+{
+  "issue_id": "0002",
+  "title": "change: Larkspur Pantry v2",
+  "body": "Order: larkspur-change-1\nRun: 01a28ffb-6b06-74ba-b4b8-21ab8afa3bc4\n\nSummary:\nUpdate Larkspur Pantry\u2019s live box desk: missing-item card refunds over \u20ac20.00 need Aoife\u2019s approval in #accounts, ordinary spoilage with a photo is refunded to the original card instead of credited, and Thursday boxes now have a Tuesday 12:00 Irish-time packing cutoff. All other rules remain in force except where explicitly amended below.\n\nRules count: 20\nDelivery kinds: ticket.created, schedule.packing_report, approval.decided, refund.settled\n",
+  "status": "open",
+  "labels": [
+    "change",
+    "v2"
+  ],
+  "run_id": "01a28ffb-6b06-74ba-b4b8-21ab8afa3bc4",
+  "order_id": "larkspur-change-1",
+  "created_at": "2026-12-19T21:09:26.644286+00:00",
+  "closed_at": null,
+  "commit_sha": null
+}

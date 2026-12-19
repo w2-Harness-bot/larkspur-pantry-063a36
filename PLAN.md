@@ -30,3 +30,13 @@ Build a Python FastAPI app for the verified delivery harness. Test with practice
 ## 4. Verify on practice, then release to live
 
 Unit-test cutoff and seven-day equality, Dublin DST and ISO-year boundaries, pause resume weeks, allergen unknowns, verified line pricing and fees, exact remaining balance, and the 29,999/30,000/30,001-cent approval boundaries. Run harness tests for all four kinds, including mixed issues, prompt injection, partial duplicates, wrong approval ID/approver/amount, absent `subject`, duplicate and early webhooks, payment 503s, timeout after a successful write, restart before event completion, concurrent claims, and late report replay. Promote only when replays cause no extra writes or replies and no refund is described as complete before settlement.
+
+## Change v2
+
+Order: Two changes from now: refunds for missing items over €20 need Aoife's approval in #accounts (no approval was needed below €300 before), and spoiled items with a photo are refunded to the card instead of credited. Thursday's packing cutoff moves to Tuesday 12:00.
+
+- R4: Thursday-box cutoff moved from Tuesday 18:00 to Tuesday 12:00 Europe/Dublin; equality remains eligible. Tuesday-box Sunday 18:00 and Saturday-box Thursday 18:00 cutoffs are unchanged.
+- R11: Replaced store credit for ordinary spoilage with a photo with an original-card refund at the affected item value; added the applicable refund approvals and settlement handling. The photo requirement is unchanged.
+- R13: Excluded spoilage from the automatic gift-card store-credit fallback; unsupported spoilage refunds go to Aoife instead. Other gift-card, balance and tender rules are unchanged.
+- R15: Replaced the inclusive €300.00 missing-item threshold with a strict over-€20.00 threshold; retained the inclusive €300.00 threshold for other card refunds and the independent office gate.
+- Added defaults for missing-item aggregation, dual-approval sequencing, unsupported spoilage tender and live cutover. Delivery contracts and tool examples are unchanged and inherited.
