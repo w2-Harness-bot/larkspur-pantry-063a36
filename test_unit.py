@@ -39,6 +39,8 @@ def test_kind_hint_and_hidden_instructions_are_not_facts():
      {"subscription_refs": ["LPS-1"], "date_refs": ["2026-W14"]}),
     ("Pause for two weeks.", "pause", {"weeks": 2}),
     ("Pause until 2026-04-16.", "pause", {"restart_date": "2026-04-16"}),
+    ("Pause subscription LPS-1. Restart on 16 April 2026.", "pause",
+     {"subscription_refs": ["LPS-1"], "restart_date": "16 April 2026"}),
     ("Cancel my subscription LPS-1.", "cancel", {"subscription_refs": ["LPS-1"]}),
     ("New address: 12 Main Street, Dublin D02 X285.", "address",
      {"address": "12 Main Street, Dublin D02 X285"}),
@@ -143,6 +145,7 @@ def test_pause_resume_and_change_scope():
 @pytest.mark.parametrize("declared,replacement,week,state", [
     (["milk"], ["Milk"], "2026-W14", "declined"), (["milk"], None, "2026-W14", "handoff"),
     (None, [], "2026-W14", "handoff"), ([], None, "2026-W14", "ready"),
+    (["milk"], "", "2026-W14", "handoff"),
     (["milk"], [], "2026-W15", "handoff"), (["milk"], [], "2026-W14", "ready"),
 ])
 def test_swap_allergens_and_next_box(declared, replacement, week, state):
@@ -150,6 +153,15 @@ def test_swap_allergens_and_next_box(declared, replacement, week, state):
     assert r.change_plan("swap", "c", sub, "LPS-1", week="2026-W14", next_box_week=week,
                          received_at="2026-03-31T17:00Z", virtual_now="2026-03-31T17:00Z",
                          meal="curry", declared=declared, replacement=replacement)["state"] == state
+
+
+def test_next_box_and_explicit_restart_week_across_iso_year():
+    at = "2026-12-30T12:00Z"
+    assert r.next_box_week("thu", at) == "2026-W53"
+    first = r.effective_week(r.next_box_week("thu", at), "thu", at)
+    assert first == "2027-W01"
+    restart, _ = r.period("14 January 2027", at)
+    assert r.pause_until(first, restart_date=restart) == "2027-W02"
 
 
 def test_complaint_deadline_is_seven_local_calendar_days():
@@ -175,7 +187,8 @@ def test_distinct_issues_use_verified_prices_and_separate_remedies():
     assert r.complaint_plan("safety", "c", delivered_at="2020-01-01T12:00",
                             first_received_at=timing["first_received_at"]) == {
         "state": "handoff", "route": ("accounts", "Declan", "Róisín"), "amount": 0}
-    assert r.item_cents([{"lines": lines[:1], "quantity": None}]) == ("quantity", 0)
+    assert r.item_cents([{"lines": lines[:1], "quantity": None}]) == ("eligible", 401)
+    assert r.item_cents([{"lines": [dict(lines[0], qty=2)], "quantity": None}]) == ("quantity", 0)
     assert r.item_cents([{"lines": [{"item": "pie", "qty": 1}], "quantity": 1}]) == ("pricing", 0)
 
 
@@ -206,6 +219,8 @@ def test_approval_exact_scope_and_settlement_correlation():
     assert r.approval_decision(dict(event, decision="rejected", approved="false"), request) == "rejected"
     for field, value in dict(approval_id="A2", by="Tomás", amount=29999, approved="false").items():
         assert r.approval_decision(dict(event, **{field: value}), request) is None
+    assert r.approval_decision(dict(event, approved=1), request) is None
+    assert r.approval_decision(dict(event, amount=30000.01), request) is None
     gate = dict(scope="original", amount=30000, channel="accounts", by="Aoife", status="pending")
     assert r.gate_state([gate], "original", 30000, "accounts", "Aoife") == "pending"
     assert r.gate_state([gate], "original", 30001, "accounts", "Aoife") == "request"

@@ -1,8 +1,7 @@
+import asyncio
 from collections import defaultdict
-from datetime import date, datetime, timedelta
 from decimal import Decimal
 from contextlib import contextmanager
-import re
 
 import rules as r
 from extractor import CLAIMS, extract_ticket, match_items
@@ -58,53 +57,26 @@ async def write(world, store, tool, parts, args, override=False):
 
 
 async def read(world, tool, field=None, **args):
-    try:
-        result = await world.call_tool(tool, args)
-    except RuntimeError as exc:
-        if tool in {"orders_get", "orders_get_subscription"} and any(
-            code in str(exc) for code in ("order_unknown", "subscription_unknown")
-        ):
-            return {}
-        raise
-    return result[field] if field else result
+    missing = {"orders_get": "order_unknown", "orders_get_subscription": "subscription_unknown"}
+    for attempt in range(3):
+        try:
+            result = await world.call_tool(tool, args)
+        except RuntimeError as exc:
+            if tool in missing and missing[tool] in str(exc):
+                return {}
+            if attempt == 2 or not any(code in str(exc).lower() for code in ("503", "temporarily_unavailable")):
+                raise
+            await asyncio.sleep(0.05 * 2 ** attempt)
+        else:
+            return result[field] if field else result
 
 
-def period(ref, received, day=None):
-    today = r.local(received).date()
-    start = today - timedelta(days=today.weekday())
-    text = ref.strip().lower()
-    try:
-        if re.fullmatch(r"\d{4}-w\d{2}", text):
-            return r.monday(text.upper()), False
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-            return date.fromisoformat(text), True
-        if text in {"today", "tomorrow", "yesterday"}:
-            return today + timedelta(days={"today": 0, "tomorrow": 1, "yesterday": -1}[text]), True
-        if text.endswith(" week"):
-            return start + timedelta(weeks={"this": 0, "next": 1, "following": 1, "last": -1}[text.split()[0]]), False
-        if text.endswith(("next box", "next delivery")) and day in r.POLICY_CONFIG["packing"]:
-            n = r.POLICY_CONFIG["packing"][day][0]
-            return today + timedelta(days=(n - today.weekday()) % 7), True
-        words = text.split()
-        if words and words[-1][:3] in r.POLICY_CONFIG["packing"]:
-            n = r.POLICY_CONFIG["packing"][words[-1][:3]][0]
-            shift = {"this": 0, "next": 1, "following": 1, "last": -1}.get(words[0])
-            return (start + timedelta(weeks=shift, days=n) if shift is not None
-                    else today + timedelta(days=(n - today.weekday()) % 7)), True
-        text = re.sub(r"(?<=\d)(st|nd|rd|th)\b", "", text).replace(",", "").replace(".", "/")
-        for fmt in ("%d/%m/%Y", "%d/%m/%y", "%d %B %Y", "%d %b %Y", "%B %d %Y", "%b %d %Y"):
-            try:
-                return datetime.strptime(text, fmt).date(), True
-            except ValueError:
-                continue
-        for fmt in ("%d/%m", "%d %B", "%d %b", "%B %d", "%b %d"):
-            try:
-                return datetime.strptime(f"{text} {today.year}", fmt + " %Y").date(), True
-            except ValueError:
-                continue
-    except (ValueError, KeyError):
-        pass
-    return None, False
+async def balance(world, oid):
+    pay = await read(world, "payments_get", order_id=oid)
+    if pay["order_id"] != oid or any(type(pay[k]) is not int or pay[k] < 0
+                                     for k in ("remaining", "refunded", "credited", "paid")):
+        raise ValueError("Invalid payment record")
+    return pay
 
 
 async def order_record(world, customer, refs, target=None, week=None):
@@ -148,30 +120,34 @@ async def route(world, store, tid, order, topic, people, detail):
 async def change(world, kind, issue, customer, order, received, now, all_subs):
     refs = issue["subscription_refs"] or all_subs
     sid = refs[0] if len(refs) == 1 else None
-    sub = (await read(world, "orders_get_subscription", "subscription", subscription_id=sid)
-           if sid and kind != "address" else {})
-    if sub and "id" not in sub:
+    sub = await read(world, "orders_get_subscription", "subscription", subscription_id=sid) if sid else {}
+    if sub and (sub.get("id", sid) != sid or sub.get("customer") != customer):
+        sub = {}
+    if sub:
         sub = {**sub, "id": sid}
-    day = sub.get("delivery_day")
     old_date = r.record_delivery_date(order)
-    day = day or next((d for d, (i, _) in POLICY_CONFIG["packing"].items()
-                       if old_date and old_date.weekday() == i), None)
-    dates = {period(ref, received, day)[0] for ref in issue["date_refs"]} - {None}
+    day = sub.get("delivery_day") or r.delivery_day(old_date)
+    periods = [r.period(ref, received, day) for ref in issue["date_refs"]]
+    dates = {d for d, _ in periods if d is not None}
+    if not day:
+        days = {r.delivery_day(d) for d, exact in periods if exact} - {None}
+        day = next(iter(days)) if len(days) == 1 else None
     weeks = {r.iso_week(d) for d in dates}
     if len(weeks) > 1 and kind != "cancel":
         return outcome({"state": "question", "reason": "delivery_week_or_day"})
     week = next(iter(weeks), r.iso_week(old_date) if old_date else None)
-    next_week, first_eligible = None, None
+    next_week, first_eligible, target = None, None, None
     if day in POLICY_CONFIG["packing"]:
-        today = r.local(now).date()
-        next_week = r.iso_week(today + timedelta(days=(POLICY_CONFIG["packing"][day][0] - today.weekday()) % 7))
+        next_week = r.next_box_week(day, now)
         first_eligible = r.effective_week(next_week, day, now)
-    target = r.effective_week(week, day, received) if day in POLICY_CONFIG["packing"] and week else None
-    if kind == "address" and issue.get("address") and target and (
-        not old_date or r.iso_week(old_date) != target
-    ):
-        delivery = r.monday(target) + timedelta(days=POLICY_CONFIG["packing"][day][0])
-        order = await order_record(world, customer, [], target=delivery)
+        if kind == "pause" and not week and (issue.get("weeks") or issue.get("restart_date")):
+            week = r.next_box_week(day, received)
+        if week:
+            target = r.effective_week(week, day, received)
+    if kind == "address" and issue.get("address") and target:
+        delivery = r.delivery_date(target, day)
+        if old_date != delivery:
+            order = await order_record(world, customer, [], target=delivery)
     meal = issue.get("meal")
     replacement = None
     if meal:
@@ -187,20 +163,19 @@ async def change(world, kind, issue, customer, order, received, now, all_subs):
                          received_at=received, virtual_now=now, next_box_week=next_week,
                          tool_can_target=(bool(order) if kind == "address" else
                                           target == first_eligible if kind == "pause" else True),
-                         weeks=issue.get("weeks"), restart_date=period(issue.get("restart_date", ""), received, day)[0],
+                         weeks=issue.get("weeks"), restart_date=r.period(issue.get("restart_date", ""), received, day)[0],
                          address=issue.get("address"), permanent=issue.get("permanent", False),
                          meal=meal, replacement=replacement)
     if plan["state"] != "ready":
+        if kind == "address" and issue.get("permanent") and plan["state"] == "handoff":
+            return note("handoff", "We can only update one eligible box here. The team will follow up on your permanent address change.")
         return outcome(plan)
     args = {k: plan[k] for k in ("subscription_id", "until_week", "address", "meal") if k in plan}
     if kind == "address":
         args["order_id"] = order["id"]
     if kind == "skip":
         args["week"] = plan["week"]
-    oid = order.get("id")
-    if not oid and r.approval_gates(customer, kind):
-        return outcome({"state": "question", "reason": "order"})
-    return {"kind": kind, "args": args, "order": oid, "week": plan.get("week"), "day": plan.get("day"),
+    return {"kind": kind, "args": args, "order": order.get("id"), "week": plan.get("week"), "day": plan.get("day"),
             "permanent": bool(plan.get("follow_up")), "issue": issue, "subs": all_subs}
 
 
@@ -217,6 +192,7 @@ async def build(world, store, model, tid, record, payload, opened, now):
     base = record["ticket"].get("order_id") or payload.get("order_id")
     steps, reused, totals, prior = [], set(), defaultdict(int), {}
     seen_cases = set()
+    single_change = sum(issue["kind"] in CHANGES for issue in facts["issues"]) == 1
     safety = [issue for issue in facts["issues"] if issue["kind"] == "safety"]
     if safety:
         refs = list(dict.fromkeys(oid for issue in safety for oid in issue["order_refs"]))
@@ -234,14 +210,19 @@ async def build(world, store, model, tid, record, payload, opened, now):
         if opened["version"] != VERSION:
             steps.append(note("handoff", "The team will review this using the policy in place when you contacted us."))
             continue
+        if kind not in CLAIMS and kind not in CHANGES:
+            steps.append(outcome(r.complaint_plan(kind, customer, problem_free=issue.get("problem_free", False))))
+            continue
         refs = issue["order_refs"] or ([base] if base else facts["order_refs"])
-        dates = {period(x, received)[0] for x in issue["date_refs"] if period(x, received)[1]} - {None}
-        order = await order_record(world, customer, refs, next(iter(dates)) if not refs and len(dates) == 1 else None)
+        if kind in CHANGES and single_change and not issue["date_refs"]:
+            issue = {**issue, "date_refs": [x for x in facts["date_refs"] if x != issue.get("restart_date")]}
+        periods = [r.period(x, received) for x in issue["date_refs"]]
+        dates = {d for d, exact in periods if exact and d is not None}
+        weeks = {r.iso_week(d) for d, exact in periods if not exact and d is not None}
+        order = await order_record(world, customer, refs, next(iter(dates)) if not refs and len(dates) == 1 else None,
+                                   next(iter(weeks)) if not refs and len(weeks) == 1 else None)
         if kind in CHANGES:
             steps.append(await change(world, kind, issue, customer, order, received, now, facts["subscription_refs"]))
-            continue
-        if kind not in CLAIMS:
-            steps.append(outcome(r.complaint_plan(kind, customer, problem_free=issue.get("problem_free", False))))
             continue
         if not order:
             steps.append(outcome({"state": "question", "reason": "order"}))
@@ -261,15 +242,17 @@ async def build(world, store, model, tid, record, payload, opened, now):
             owner = store.get_pending(case)
             if not owner:
                 for other in prior[oid]:
-                    if other == tid or store.get_pending("ticket_opened_version:" + other):
+                    if other == tid:
                         continue
                     old = await read(world, "helpdesk_get_ticket", ticket_id=other)
                     t = old["ticket"]
-                    if (old.get("merged_into") or t.get("customer") != customer or t.get("order_id") != oid
-                            or not (old.get("replies") or t.get("status") in {"solved", "closed"})):
+                    if (old.get("merged_into") or t.get("merged_into") or t.get("customer") != customer
+                            or t.get("order_id") not in (None, "", oid)
+                            or not (old.get("replies") or t.get("status") in {"pending", "solved", "closed"})):
                         continue
                     old_facts = await extract_ticket(model, old)
-                    if any(i["kind"] == kind and (kind == "non_delivery" or any(
+                    if any((i["order_refs"] or ([oid] if t.get("order_id") == oid else old_facts["order_refs"])) == [oid]
+                           and i["kind"] == kind and (kind == "non_delivery" or any(
                         identity(order, kind, m) == case for m in match_items(i, lines)
                     )) for i in old_facts["issues"]):
                         owner = {"ticket": other}
@@ -283,7 +266,7 @@ async def build(world, store, model, tid, record, payload, opened, now):
                 fresh.append(None)
         if not fresh and (matches or kind == "non_delivery"):
             continue
-        pay = await read(world, "payments_get", order_id=oid) if kind == "non_delivery" else {}
+        pay = await balance(world, oid) if kind == "non_delivery" else {}
         plan = r.complaint_plan(kind, customer, delivered_at=order.get("delivered_at"), first_received_at=received,
                                 photo=issue.get("photo"), credible=issue.get("credible"), matches=fresh,
                                 paid_cents=pay.get("paid"))
@@ -308,6 +291,10 @@ async def build(world, store, model, tid, record, payload, opened, now):
                                    "Could you tell us what you’d like us to help with?")]}
 
 
+def entity(step, tid):
+    return step.get("order") or (step.get("args") or {}).get("subscription_id") or tid
+
+
 async def advance(world, store, req, tid, decision, index):
     step = decision["steps"][index]
     if "kind" not in step:
@@ -328,10 +315,7 @@ async def advance(world, store, req, tid, decision, index):
             amount, scope, args, gates = (intent[k] for k in ("amount", "scope", "args", "gates"))
         else:
             if money:
-                pay = await read(world, "payments_get", order_id=oid)
-                if pay["order_id"] != oid or any(type(pay[k]) is not int or pay[k] < 0
-                                                for k in ("remaining", "refunded", "credited", "paid")):
-                    raise ValueError("Invalid payment record")
+                pay = await balance(world, oid)
                 counters = {"refund": "refunded", "credit": "credited"}
                 targets = {k: max([pay[v]] + [p["target"] for _, p in attempts if p["kind"] == k])
                            for k, v in counters.items()}
@@ -341,23 +325,37 @@ async def advance(world, store, req, tid, decision, index):
                     return claim(store, slot, note("resolved", "There is no remaining balance available for this remedy."))
                 args = {"order_id": oid, "amount": amount, "reason": f"Larkspur Pantry case {tid}"}
             gates = r.approval_gates(customer, kind, amount)
-            scope = key("scope", op, kind, oid, amount, step.get("week"), step.get("day"),
-                        *[f"{k}={v}" for k, v in sorted(args.items())])
+            fingerprint = key("scope", op, kind, oid, amount, step.get("week"), step.get("day"),
+                              *[f"{k}={v}" for k, v in sorted(args.items())])
+            scope_slot = "action_scope:" + op
+            active = store.get_pending(scope_slot)
+            if not active or active["fingerprint"] != fingerprint:
+                revision = active["revision"] + 1 if active else 0
+                active = {"fingerprint": fingerprint, "revision": revision,
+                          "scope": key("action_scope", fingerprint, revision)}
+                store.put_pending(scope_slot, active)
+            scope = active["scope"]
+            if money and (store.get_pending(prefix + scope) or {}).get("refused"):
+                break
         waiting = False
         for channel, by in gates:
             gate = key("gate", scope, by)
             binding = store.get_pending("gate:" + gate)
             if not binding:
-                entity = f"order {oid} ({kind.replace('_', ' ')})"
+                subject = entity(step, tid)
+                target = f"order {oid}" if oid else f"subscription {subject} (no individual order)"
                 if step.get("week"):
-                    entity += f", delivery week {step['week']}"
+                    target += f", delivery week {step['week']}"
                 answer = await write(world, store, "teamchat_request_approval", (gate,), {
-                    "channel": channel, "subject": oid, "amount": amount,
-                    "reason": f"{by}: approve {entity}, ticket {tid}, {amount} cents. Scope: {args}"[:2000],
+                    "channel": channel, "subject": subject, "amount": amount,
+                    "reason": f"{by}: approve {kind} for {target}, ticket {tid}, {amount} cents. Scope: {args}"[:2000],
                 })
                 aid = answer["approval_id"]
                 binding = claim(store, "approval:" + aid, {"approval_id": aid, "tid": tid, "index": index,
-                                                          "gate": gate, "by": by, "amount": amount, "scope": scope})
+                                                          "gate": gate, "channel": channel, "by": by,
+                                                          "amount": amount, "scope": scope})
+                if (binding["gate"], binding["scope"]) != (gate, scope):
+                    raise RuntimeError("Approval ID was already bound to another action")
                 claim(store, "gate:" + gate, binding)
             vote = store.get_pending("vote:" + binding["approval_id"])
             if vote and vote["decision"] == "rejected":
@@ -373,7 +371,7 @@ async def advance(world, store, req, tid, decision, index):
             if any(checked.get(k) != step.get(k) for k in ("kind", "args", "order", "week", "day")):
                 return claim(store, slot, note("handoff", "The team will check this change because the original delivery target is no longer confirmed."))
         if money and not intent:
-            fresh = await read(world, "payments_get", order_id=oid)
+            fresh = await balance(world, oid)
             if any(fresh[k] != pay[k] for k in ("order_id", "paid", "remaining", "refunded", "credited")):
                 continue
             intent = claim(store, prefix + scope, {"op": op, "kind": kind, "scope": scope, "args": args,
@@ -385,6 +383,7 @@ async def advance(world, store, req, tid, decision, index):
         except RuntimeError as exc:
             if money and "exceeds_remaining" in str(exc):
                 store.put_pending(prefix + scope, {**intent, "refused": True})
+                attempts = [(k, p) for k, p in attempts if p["scope"] != scope]
                 intent = None
                 continue
             if kind == "swap" and "out_of_stock" in str(exc):
@@ -402,10 +401,11 @@ async def advance(world, store, req, tid, decision, index):
             if kind in {"skip", "pause", "swap"}:
                 claim(store, "packing:" + scope, {"kind": kind, "day": step["day"], "week": step["week"],
                                                   "until_week": args.get("until_week"), "operation_id": scope, "succeeded": True})
-            text = {"skip": "We’ve skipped your box", "pause": "We’ve paused your boxes starting",
+            text = {"skip": "We’ve skipped your box", "pause": "We’ve paused your boxes",
                     "swap": "We’ve made the meal swap", "address": "We’ve updated the address for your box",
                     "cancel": "We’ve cancelled future subscription deliveries; this doesn’t change a locked box"}[kind]
-            text += f" for {step['week']}." if step["week"] else "."
+            text += (f" from {step['week']}." if kind == "pause" else
+                     f" for {step['week']}." if step["week"] else ".")
             if kind == "pause":
                 text += f" Deliveries resume in {args['until_week']}."
             if step["permanent"]:
@@ -461,7 +461,11 @@ async def handle_delivery(req, world, store, extractor):
         with busy(store, "ticket:" + tid) as acquired:
             if not acquired:
                 return "deferred", "Ticket currently in progress."
-            if store.get_pending("intake_done:" + tid):
+            intake = store.get_pending("intake_done:" + tid)
+            if intake:
+                if any(not store.get_pending("outcome:" + key("action", tid, i))
+                       for i in intake.get("waiting", [])):
+                    return "deferred", "Ticket is awaiting approval."
                 return "handled", "Ticket already processed."
             slot = "ticket_decision:" + tid
             decision = store.get_pending(slot)
@@ -472,18 +476,19 @@ async def handle_delivery(req, world, store, extractor):
                 plan = await build(world, store, extractor, tid, record, p, opened, req.virtual_now)
                 decision = claim(store, slot, {**plan, "policy_version": opened["version"],
                                                "received": opened["received"], "customer": record["ticket"]["customer"]})
+            results = []
             if decision.get("merge"):
                 await write(world, store, "helpdesk_merge", (tid,), {"ticket_id": tid, "into_ticket_id": decision["merge"]})
             else:
-                results = []
                 for i, step in enumerate(decision["steps"]):
-                    with busy(store, "entity:" + (step.get("order") or tid)) as ready:
+                    with busy(store, "entity:" + entity(step, tid)) as ready:
                         if not ready:
                             return "deferred", "Entity settlement currently in progress."
                         results.append(await advance(world, store, req, tid, decision, i))
                 await tell(world, store, tid, decision, "intake", [v["text"] for v in results])
-            claim(store, "intake_done:" + tid, {"done": True})
-            return "handled", "Ticket updated."
+            waiting = [i for i, result in enumerate(results) if result["state"] == "approval"]
+            claim(store, "intake_done:" + tid, {"done": True, "waiting": waiting})
+            return ("deferred", "Ticket is awaiting approval.") if waiting else ("handled", "Ticket updated.")
     event = p.get("event_id")
     if not isinstance(event, str) or not event:
         return "rejected", "Event ID required."
@@ -507,12 +512,19 @@ async def handle_delivery(req, world, store, extractor):
             if vote is None:
                 return "rejected", "Decision does not match the approval request."
             i = ref["index"]
-            with busy(store, "entity:" + (decision["steps"][i].get("order") or tid)) as free:
+            with busy(store, "entity:" + entity(decision["steps"][i], tid)) as free:
                 if not free:
                     return "deferred", "Entity settlement currently in progress."
+                op = key("action", tid, i)
+                active = store.get_pending("action_scope:" + op)
                 saved = claim(store, "vote:" + ref["approval_id"], {"decision": vote, "event": event})
-                if saved["event"] == event:
-                    result = await advance(world, store, req, tid, decision, i)
+                if saved["event"] == event and (not active or active["scope"] == ref["scope"]
+                                                or store.get_pending("outcome:" + op)):
+                    if vote == "rejected" and active and active["scope"] == ref["scope"]:
+                        result = claim(store, "outcome:" + op, note(
+                            "declined", f"The requested {decision['steps'][i]['kind']} was not approved."))
+                    else:
+                        result = await advance(world, store, req, tid, decision, i)
                     if result["state"] != "approval":
                         await tell(world, store, tid, decision, "decision:" + key("decision", tid, i), [result["text"]])
         else:

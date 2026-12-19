@@ -1,3 +1,4 @@
+import re
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
@@ -42,6 +43,60 @@ def monday(week):
     if iso_week(day) != week:
         raise ValueError("Expected canonical ISO week")
     return day
+
+
+def delivery_day(order_date):
+    return next((day for day, (weekday, _) in POLICY_CONFIG["packing"].items()
+                 if order_date is not None and order_date.weekday() == weekday), None)
+
+
+def delivery_date(week, day):
+    return monday(week) + timedelta(days=POLICY_CONFIG["packing"][day][0])
+
+
+def next_box_week(day, now):
+    today = local(now).date()
+    weekday = POLICY_CONFIG["packing"][day][0]
+    return iso_week(today + timedelta(days=(weekday - today.weekday()) % 7))
+
+
+def period(ref, received, day=None):
+    """Return a date and whether the reference identified a day rather than a week."""
+    today = local(received).date()
+    start = today - timedelta(days=today.weekday())
+    text = ref.strip().lower()
+    shifts = {"this": 0, "next": 1, "following": 1, "last": -1}
+    try:
+        if re.fullmatch(r"\d{4}-w\d{2}", text):
+            return monday(text.upper()), False
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            return date.fromisoformat(text), True
+        if text in {"today", "tomorrow", "yesterday"}:
+            return today + timedelta(days={"today": 0, "tomorrow": 1, "yesterday": -1}[text]), True
+        if text.endswith(" week"):
+            return start + timedelta(weeks=shifts[text.split()[0]]), False
+        if text.endswith(("next box", "next delivery")) and day in POLICY_CONFIG["packing"]:
+            return delivery_date(next_box_week(day, received), day), True
+        words = text.split()
+        if words and words[-1] in ("tue", "tuesday", "thu", "thursday", "sat", "saturday"):
+            named = words[-1][:3]
+            shift = shifts.get(words[0])
+            week = iso_week(start + timedelta(weeks=shift)) if shift is not None else next_box_week(named, received)
+            return delivery_date(week, named), True
+        text = re.sub(r"(?<=\d)(st|nd|rd|th)\b", "", text).replace(",", "").replace(".", "/")
+        for fmt in ("%d/%m/%Y", "%d/%m/%y", "%d %B %Y", "%d %b %Y", "%B %d %Y", "%b %d %Y"):
+            try:
+                return datetime.strptime(text, fmt).date(), True
+            except ValueError:
+                continue
+        for fmt in ("%d/%m", "%d %B", "%d %b", "%B %d", "%b %d"):
+            try:
+                return datetime.strptime(f"{text} {today.year}", fmt + " %Y").date(), True
+            except ValueError:
+                continue
+    except (ValueError, KeyError):
+        pass
+    return None, False
 
 
 def cutoff(week, day):
@@ -144,8 +199,8 @@ def change_plan(kind, customer, subscription=None, named_id=None, *, week=None,
     handoff = {"state": "handoff", "route": route(customer, "kitchen")}
     if kind == "cancel":
         return {"state": "ready", "subscription_id": named_id} if tool_can_target else handoff
-    if not day and order_date:
-        day = next((d for d, (i, _) in POLICY_CONFIG["packing"].items() if i == order_date.weekday()), None)
+    if not day:
+        day = delivery_day(order_date)
     week = week or (iso_week(order_date) if order_date else None)
     if not week or day not in POLICY_CONFIG["packing"]:
         return {"state": "question", "reason": "delivery_week_or_day"}
@@ -161,11 +216,13 @@ def change_plan(kind, customer, subscription=None, named_id=None, *, week=None,
         if not meal:
             return {"state": "question", "reason": "replacement", "week": target}
         declared = subscription.get("allergens") if declared is None else declared
-        known = {a.strip().casefold() for a in replacement or ()}
-        if declared and known.intersection(a.strip().casefold() for a in declared):
-            return {"state": "declined", "reason": "declared_allergen", "week": target}
-        if declared is None or (declared and replacement is None):
+        valid = lambda value: isinstance(value, (list, tuple)) and all(
+            isinstance(a, str) and a.strip() for a in value)
+        if not valid(declared) or (declared and not valid(replacement)):
             return {**handoff, "reason": "allergen_unknown", "week": target}
+        known = {a.strip().casefold() for a in replacement or ()} if declared else set()
+        if known.intersection(a.strip().casefold() for a in declared):
+            return {"state": "declined", "reason": "declared_allergen", "week": target}
         tool_can_target = next_box_week == target
     if not tool_can_target or local(virtual_now).astimezone(UTC) > cutoff(target, day).astimezone(UTC):
         return {**handoff, "reason": "unsafe_target", "week": target}
@@ -184,7 +241,10 @@ def item_cents(matches):
         lines = [line for line in match["lines"] if line.get("kind") != "fee"]
         if not lines or any(type(line.get("qty")) is not int or line["qty"] < 1 for line in lines):
             return "pricing", 0
-        if type(qty) is not int or not 0 < qty <= sum(line["qty"] for line in lines):
+        ordered = sum(line["qty"] for line in lines)
+        if qty is None and ordered == 1:
+            qty = 1
+        if type(qty) is not int or not 0 < qty <= ordered:
             return "quantity", 0
         try:
             prices = {Decimal(str(line["price"])) for line in lines}
@@ -259,8 +319,8 @@ def exact_amount(value, cents):
 
 def approval_decision(event, request):
     decision, flag = event.get("decision"), event.get("approved")
-    approved = flag is True or flag in ("true", "approved")
-    rejected = flag is False or flag == "false"
+    approved = flag is True or (type(flag) is str and flag in ("true", "approved"))
+    rejected = flag is False or (type(flag) is str and flag == "false")
     if (request and request["approval_id"] == event.get("approval_id")
             and request["by"] == event.get("by") and exact_amount(event.get("amount"), request["amount"])
             and (decision == "approved" and approved or decision == "rejected" and rejected)):

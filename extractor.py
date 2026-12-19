@@ -24,12 +24,12 @@ KINDS = {
 }
 PATTERNS = {
     "safety": r"\b(?:food poison(?:ing|ed)?|(?:felt|got|became|made (?:me|us|him|her|them|my \w+)) (?:very )?(?:ill|sick|unwell)|(?:was|were|been) (?:ill|sick|vomiting)|vomit\w*|throwing up|threw up|diarrh[oe]+a|stomach cramps|hospital(?:ised|ized)?|anaphyla\w*|(?:allergic|allergy) reaction|hives|(?:face|lips?|throat) (?:swelled|swollen)|chok\w+|(?:cut|injured|burned) (?:my|me|us|his|her)|foreign (?:object|material|body)|(?:glass|metal|plastic) (?:shards?|fragments?)|(?:piece|bit|shard|fragment)s? of (?:glass|metal|plastic)|(?:glass|metal|plastic|hair|insects?|worms?|maggots?|bugs?|stones?) (?:in|inside) (?:my|our|the|a)|(?:cross[- ]?)?contaminat\w*|undeclared allergen|allergen exposure|(?:raw|undercooked) (?:chicken|poultry|pork)|(?:chicken|poultry|pork) (?:was |is )?(?:raw|undercooked))\b",
-    "missing": r"\b(?:missing|omitted|short of|left out|not (?:in|included|packed)|(?:was|were) left off|(?:forgot|forgotten) to (?:pack|include)|no\s+.{1,75}?\s+(?:in|inside|with) (?:my|our|the) (?:box|order|delivery)|(?:did not|didn't|never) (?:get|receive) (?!.*\b(?:box|delivery|order|refund|credit)\b))",
+    "missing": r"\b(?:missing|omitted|short (?:of|by)|left out|not (?:in|included|packed)|(?:was|were) left off|(?:forgot|forgotten) to (?:pack|include)|no\s+.{1,75}?\s+(?:in|inside|with) (?:my|our|the) (?:box|order|delivery)|(?:did not|didn't|never|haven't|have not) (?:get|receive|received) (?!.*\b(?:box|delivery|order|refund|credit)\b))",
     "damage": r"\b(?:damag(?:e|ed)|crushed|squashed|broken|leak(?:ed|ing|y)|burst|split open|spilled|dented|torn|smashed)\b",
     "spoilage": r"\b(?:spoil(?:ed|t|age)|rotten|rancid|mou?ld(?:y|ed)?|gone off|(?:smell(?:s|ed)?|tast(?:es|ed)) (?:really )?(?:off|sour|bad|rotten)|(?:past|out of) (?:its )?(?:use[- ]by|date)|sour smell)\b",
     "non_delivery": r"\b(?:never (?:arrived|turned up|showed up|came|delivered)|(?:didn't|did not|hasn't|has not) (?:arrive|turn up|show up|come)|(?:never|didn't|did not|haven't|have not) (?:get|receive|got|received) (?:my |our |the |a )?(?:box|order|delivery)|not (?:arrived|received|delivered)|no (?:box|delivery) (?:arrived|came|at all)|(?:still )?waiting for (?:my|our|the) (?:box|delivery)|non[- ]delivery)\b",
     "skip": r"\b(?:skip|miss out|omit)\b",
-    "pause": r"\b(?:pause|suspend|put .{0,45} on hold|hold (?:my|our|the) (?:deliveries|subscription)|take a break)\b",
+    "pause": r"\b(?:pause|suspend|put .{0,45} on hold|hold (?:my|our|the) (?:boxes|deliveries|subscription)|take a break|(?:stop|hold off on) .{0,45}(?:for .{1,20} weeks?|until))\b",
     "cancel": r"\b(?:cancel|end|terminate|stop)\b.{0,80}\b(?:subscription|membership|future (?:boxes|deliveries)|recurring (?:boxes|deliveries)|all (?:future )?deliveries)\b|\bcancel\b.{0,30}\bLPS-[\w-]+\b",
     "address": r"\b(?:new (?:delivery )?address|(?:change|update|correct|switch|amend)\b.{0,40}\baddress|(?:send|deliver|ship)\b.{0,100}\b(?:instead|address|to \d)|(?:moved|moving) (?:house|to)|address (?:change|correction))\b",
     "swap": r"\b(?:swap|substitut(?:e|ion)|replace|switch .{1,65} (?:for|to))\b",
@@ -76,7 +76,7 @@ def kinds_in(text):
     if re.search(r"\b(?:allergic to|allergy to|allergen)\b", text, re.I) and re.search(
             r"\b(?:contained|included|ate|served|packed|expos(?:ed|ure)|found .{1,35} in)\b", text, re.I):
         kinds.add("safety")
-    if re.search(r"\b(?:entire|whole) (?:box|order|delivery)\b.{0,25}\bmissing\b|\b(?:box|order|delivery)\s+(?:[A-Z]+-[\w-]+\s+)?(?:is |was )?missing\b(?!\s+\w)", text, re.I):
+    if re.search(r"\b(?:entire|whole) (?:box|order|delivery)\b.{0,25}\bmissing\b|\b(?:box|order|delivery)\s+(?:[A-Z]+-[\w-]+\s+)?(?:is |was )?missing\b(?!\s+\w)|\bno (?:box|delivery)\s*[.!?]*$", text, re.I):
         kinds.add("non_delivery")
     if "non_delivery" in kinds:
         if not re.search(r"\b(?:box|order|delivery|parcel|shipment)\b", text, re.I):
@@ -133,7 +133,7 @@ def facts(text, kind):
     result = {"kind": kind, "clause": text, "order_refs": [x.upper() for x in hits(ORDER, text)],
               "subscription_refs": [x.upper() for x in hits(SUB, text)], "date_refs": hits(WHEN, text)}
     if kind == "pause":
-        restart = re.search(r"\b(?:until|resum(?:e|ing)|restart(?:ing)?|start again|back)\b\s*[:,]?\s*(?:(?:on|from|in)\s+)?(" + WHEN + ")", text, re.I)
+        restart = re.search(r"\b(?:until|resum(?:e|es|ing)|restart(?:s|ing)?|start again|back)\b\s*[:,]?\s*(?:(?:on|from|in|is)\s+)?(" + WHEN + ")", text, re.I)
         duration = re.search(DURATION, text, re.I)
         if duration:
             n = duration[1].lower()
@@ -205,6 +205,18 @@ async def extract_ticket(extractor: BoundedExtractor, record: dict) -> dict:
                 if kind == "non_delivery":
                     issue["credible"] = True  # Classification of the quoted report, not proof of delivery status.
                 (fallback if kind == "refund" else issues).append(issue)
+    if not issues and not fallback and hint in CHANGES | {"invoice"}:
+        # The category can identify the requested operation, not its operands.
+        issues.append(facts(text, hint))
+    if not issues and not fallback and re.search(FINE, text, re.I):
+        issues.append(facts(text, "refund"))
+    changes = [i for i in issues if i["kind"] in CHANGES]
+    if len(changes) == 1 and changes[0]["kind"] == "pause" and not changes[0].get("restart_date"):
+        # A restart may be supplied in its own sentence.
+        restart = facts(text, "pause").get("restart_date")
+        if restart:
+            changes[0]["restart_date"] = restart
+            changes[0]["date_refs"] = [ref for ref in changes[0]["date_refs"] if ref != restart]
     addresses = [i for i in issues if i["kind"] == "address"]
     if len(addresses) == 1 and not addresses[0]["address"]:
         # Keep an address on its own line with the sole address request.
