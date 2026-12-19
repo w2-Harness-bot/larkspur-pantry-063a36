@@ -45,6 +45,10 @@ def test_kind_hint_and_hidden_instructions_are_not_facts():
     ("New address: 12 Main Street, Dublin D02 X285.", "address",
      {"address": "12 Main Street, Dublin D02 X285"}),
     ("Swap the pie for the curry next week.", "swap", {"meal": "curry", "date_refs": ["next week"]}),
+    ("Swap the curry for the Creamy Vegetable Pie on Thursday (LPS-1).", "swap",
+     {"meal": "Creamy Vegetable Pie", "date_refs": ["Thursday"], "subscription_refs": ["LPS-1"]}),
+    ("Swap to chickpea curry with spinach for next week.", "swap",
+     {"meal": "chickpea curry with spinach", "date_refs": ["next week"]}),
     ("Fix my invoice.", "invoice", {}),
     ("Box LKO-904 never arrived.", "non_delivery", {"order_refs": ["LKO-904"], "credible": True}),
     ("The pie was crushed.", "damage", {}),
@@ -153,6 +157,16 @@ def test_swap_allergens_and_next_box(declared, replacement, week, state):
     assert r.change_plan("swap", "c", sub, "LPS-1", week="2026-W14", next_box_week=week,
                          received_at="2026-03-31T17:00Z", virtual_now="2026-03-31T17:00Z",
                          meal="curry", declared=declared, replacement=replacement)["state"] == state
+
+
+def test_swap_uses_the_named_menu_options_recorded_allergens():
+    pie = {"name": "Creamy Vegetable Pie", "allergens": ["milk"]}
+    curry = {"name": "Chickpea Curry", "allergens": []}
+    assert r.swap_replacement("creamy veggie pie", [pie, curry]) == (pie["name"], ["milk"])
+    assert r.swap_replacement("veggie option", [pie, curry]) == (pie["name"], ["milk"])
+    assert r.swap_replacement("curry chickpea", [pie, curry]) == (curry["name"], [])
+    assert r.swap_replacement("veggie option", [pie, {"name": "Vegetable Curry"}]) == (None, None)
+    assert r.swap_replacement("vegetable curry", [{"name": "Vegetable Curry"}]) == ("Vegetable Curry", None)
 
 
 def test_next_box_and_explicit_restart_week_across_iso_year():

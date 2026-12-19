@@ -148,15 +148,7 @@ async def change(world, kind, issue, customer, order, received, now, all_subs):
         delivery = r.delivery_date(target, day)
         if old_date != delivery:
             order = await order_record(world, customer, [], target=delivery)
-    meal = issue.get("meal")
-    replacement = None
-    if meal:
-        norm = meal.casefold()
-        options = [m for m in (sub.get("meals") or []) if norm == str(m.get("name", "")).casefold()]
-        if not options:
-            options = [m for m in (sub.get("meals") or []) if norm in str(m.get("name", "")).casefold()]
-        if len(options) == 1:
-            meal, replacement = options[0]["name"], options[0].get("allergens")
+    meal, replacement = r.swap_replacement(issue.get("meal"), sub.get("meals"))
     if kind == "address" and not issue.get("address"):
         return outcome({"state": "question", "reason": "usable_address"})
     plan = r.change_plan(kind, customer, sub, sid, week=week, day=day, order_date=old_date,

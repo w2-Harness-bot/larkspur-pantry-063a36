@@ -182,6 +182,29 @@ def route(customer, topic):
     return POLICY_CONFIG["money" if topic in ("money", "pricing", "settlement") else "kitchen"]
 
 
+def swap_replacement(meal, meals):
+    """Return a unique menu name and its recorded allergens, never inferred ones."""
+    if not meal:
+        return None, None
+
+    def words(name):
+        aliases = dict.fromkeys(("veg", "veggie", "veggies", "vegetables"), "vegetable")
+        return tuple(aliases.get(w, w) for w in re.findall(r"\w+", name.casefold()))
+
+    menu = [(m["name"].strip(), m.get("allergens")) for m in meals or ()
+            if isinstance(m.get("name"), str) and m["name"].strip()]
+    exact = [m for m in menu if m[0].casefold() == meal.casefold()]
+    requested = words(meal)
+    if requested == ("vegetable", "option"):
+        requested = ("vegetable",)
+    matching = exact or [m for m in menu if words(m[0]) == requested]
+    if not matching and requested:
+        matching = [m for m in menu if set(requested) <= set(words(m[0]))]
+    if len(matching) == 1:
+        return matching[0]
+    return (None, None) if matching else (meal, None)
+
+
 def change_plan(kind, customer, subscription=None, named_id=None, *, week=None,
                 day=None, order_date=None, received_at=None, virtual_now=None,
                 tool_can_target=False, next_box_week=None, declared=None, replacement=None,

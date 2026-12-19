@@ -142,14 +142,15 @@ def facts(text, kind):
             result["restart_date"] = restart[1]
             result["date_refs"] = [d for d in result["date_refs"] if d != restart[1]]
     if kind == "swap":
-        swap = re.search(r"\b(swap|switch|replace|substitute)\b\s+(.+?)\s+\b(for|with|to)\s+(.+)", text, re.I)
         direct = re.search(r"\b(?:swap|switch)\s+to\s+(.+)", text, re.I)
-        if swap or direct:
-            old, meal = (swap[2], swap[4]) if swap else ("", direct[1])
-            if swap and swap[1].lower() == "substitute" and swap[3].lower() == "for":
+        swap = re.search(r"\b(swap|switch|replace|substitute)\b\s+(.+?)\s+\b(for|with|to)\s*[:,]?\s+(.+)", text, re.I)
+        if direct or swap:
+            old, meal = ("", direct[1]) if direct else (swap[2], swap[4])
+            if not direct and swap[1].lower() == "substitute" and swap[3].lower() == "for":
                 old, meal = meal, old
-            meal = re.split(WHEN + r"|\b(?:please|instead|subscription)\b|[,.!?;]", meal, maxsplit=1, flags=re.I)[0]
-            meal = re.sub(r"^(?:the|a|an)\s+", "", meal.strip(), flags=re.I)
+            context = rf"(?:\b(?:on|for|in|from)\s+)?(?:{WHEN}|{SUB}|\bsubscription\b)"
+            meal = re.split(context + r"|\b(?:please|instead)\b|[,.!?;()]", meal, maxsplit=1, flags=re.I)[0]
+            meal = re.sub(r"^(?:the|a|an)\s+", "", meal.strip(" ,:–-"), flags=re.I)
             if 0 < len(meal) <= 200 and not re.search(r"\bor\b", meal, re.I):
                 result.update(meal=meal, original_meal=old.strip()[:200] or None)
     if kind == "address":
