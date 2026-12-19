@@ -119,7 +119,7 @@ def test_owned_order_and_issue_level_duplicates():
 
 @pytest.mark.parametrize("week,day,at,next_week", [
     ("2026-W14", "tue", "2026-03-29T17:00+00:00", "2026-W15"),
-    ("2026-W14", "thu", "2026-03-31T17:00+00:00", "2026-W15"),
+    ("2026-W14", "thu", "2026-03-31T11:00+00:00", "2026-W15"),
     ("2026-W53", "sat", "2026-12-31T18:00+00:00", "2027-W01"),
 ])
 def test_cutoff_equality_and_one_second_late(week, day, at, next_week):
@@ -128,10 +128,16 @@ def test_cutoff_equality_and_one_second_late(week, day, at, next_week):
     assert r.effective_week(week, day, at + timedelta(seconds=1)) == next_week
 
 
+def test_legacy_thursday_cutoff_stays_with_its_policy_version():
+    at = "2026-03-31T17:00Z"
+    assert r.effective_week("2026-W14", "thu", at, policy_version="v1") == "2026-W14"
+    assert r.effective_week("2026-W14", "thu", at) == "2026-W15"
+
+
 def test_pause_resume_and_change_scope():
     sub = {"id": "LPS-1", "customer": "c", "delivery_day": "thu"}
-    opts = dict(week="2026-W53", received_at="2026-12-29T18:00",
-                virtual_now="2026-12-29T18:00", tool_can_target=True)
+    opts = dict(week="2026-W53", received_at="2026-12-29T12:00",
+                virtual_now="2026-12-29T12:00", tool_can_target=True)
     assert r.change_plan("skip", "c", sub, **opts)["reason"] == "subscription"
     assert r.change_plan("skip", "c", sub, "LPS-1", **opts)["week"] == "2026-W53"
     assert r.change_plan("pause", "c", sub, "LPS-1", weeks=2, **opts)["until_week"] == "2027-W02"
@@ -155,7 +161,7 @@ def test_pause_resume_and_change_scope():
 def test_swap_allergens_and_next_box(declared, replacement, week, state):
     sub = {"id": "LPS-1", "customer": "c", "delivery_day": "thu"}
     assert r.change_plan("swap", "c", sub, "LPS-1", week="2026-W14", next_box_week=week,
-                         received_at="2026-03-31T17:00Z", virtual_now="2026-03-31T17:00Z",
+                         received_at="2026-03-31T11:00Z", virtual_now="2026-03-31T11:00Z",
                          meal="curry", declared=declared, replacement=replacement)["state"] == state
 
 
@@ -192,10 +198,11 @@ def test_distinct_issues_use_verified_prices_and_separate_remedies():
     issues = {i["kind"]: i for i in extract("One dessert was missing. The fish smelled off.")["issues"]}
     timing = dict(delivered_at="2026-04-02T12:00", first_received_at="2026-04-03T12:00")
     matches = match_items(issues["missing"], lines)
-    for kind, photo, remedy in [("missing", False, "refund"), ("damage", False, "refund"),
-                                ("spoilage", True, "credit")]:
+    for kind, photo in [("missing", False), ("damage", False), ("spoilage", True)]:
         assert r.complaint_plan(kind, "c", matches=matches, photo=photo, **timing) == {
-            "state": "eligible", "kind": remedy, "amount": 401}
+            "state": "eligible", "kind": "refund", "amount": 401}
+    assert r.complaint_plan("spoilage", "c", matches=matches, photo=True,
+                            policy_version="v1", **timing)["kind"] == "credit"
     assert r.complaint_plan("spoilage", "c", photo=issues["spoilage"]["photo"], **timing)["reason"] == "photo"
     assert r.complaint_plan("non_delivery", "c", credible=True, paid_cents=5900, **timing)["amount"] == 5900
     assert r.complaint_plan("safety", "c", delivered_at="2020-01-01T12:00",
@@ -214,12 +221,32 @@ def test_balance_and_tender():
     assert r.payment_plan("refund", 400, 399, tender="mixed")["route"] == ("accounts", "Aoife")
 
 
+def test_spoilage_has_no_automatic_gift_card_fallback():
+    gift = {"gift_card": True}
+    assert r.remedy_for_tender("spoilage", "refund", gift) is None
+    assert r.remedy_for_tender("spoilage", "refund", {"mixed_tender": True}) is None
+    assert r.remedy_for_tender("spoilage", "refund", {"tender": "card"}) == "refund"
+    assert r.remedy_for_tender("missing", "refund", gift) == "credit"
+
+
+@pytest.mark.parametrize("claim_kind", ["damage", "non_delivery", "spoilage"])
 @pytest.mark.parametrize("amount,aoife", [(29999, False), (30000, True), (30001, True)])
-def test_approval_threshold_and_independent_office_gate(amount, aoife):
-    assert set(r.approval_gates("office-c", "refund", amount)) == {
-        ("office-orders", "Tomás")} | ({("accounts", "Aoife")} if aoife else set())
+def test_other_refund_threshold_and_independent_office_gate(claim_kind, amount, aoife):
+    expected = (("office-orders", "Tomás"),) + ((("accounts", "Aoife"),) if aoife else ())
+    assert r.approval_gates("office-c", "refund", amount, claim_kind=claim_kind) == expected
     assert not r.approval_gates("c", "credit", amount)
     assert r.approval_gates("office-c", "skip", 0) == (("office-orders", "Tomás"),)
+
+
+@pytest.mark.parametrize("remaining,aoife", [(1999, False), (2000, False), (2001, True)])
+def test_missing_approval_uses_combined_payable_cents(remaining, aoife):
+    amount = r.payment_plan("refund", 1250 + 1250, remaining)["legs"]["refund"]
+    accounts = (("accounts", "Aoife"),) if aoife else ()
+    assert r.approval_gates("c", "refund", amount, claim_kind="missing") == accounts
+    assert r.approval_gates("office-c", "refund", amount, claim_kind="missing") == (
+        ("office-orders", "Tomás"),) + accounts
+    assert not r.approval_gates("c", "credit", amount, claim_kind="missing")
+    assert not r.approval_gates("c", "refund", amount, claim_kind="missing", policy_version="v1")
 
 
 def test_approval_exact_scope_and_settlement_correlation():

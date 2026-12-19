@@ -3,7 +3,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
-POLICY_CONFIG = {
+V1_POLICY_CONFIG = {
     "timezone": "Europe/Dublin",
     "packing": {"tue": (1, 2), "thu": (3, 2), "sat": (5, 2)},
     "cutoff": time(18),
@@ -17,6 +17,12 @@ POLICY_CONFIG = {
     "safety": ("accounts", "Declan", "Róisín"),
     "settled_statuses": ("settled", "succeeded", "success"),
     "signature": "The Larkspur Pantry team",
+}
+POLICY_CONFIG = {
+    **V1_POLICY_CONFIG,
+    "thursday_cutoff": time(12),
+    "spoilage_remedy": "refund",
+    "missing_item_approval_cents": 2_000,
 }
 DUBLIN = ZoneInfo(POLICY_CONFIG["timezone"])
 UTC = timezone.utc
@@ -99,14 +105,15 @@ def period(ref, received, day=None):
     return None, False
 
 
-def cutoff(week, day):
+def cutoff(week, day, *, policy_version="v2"):
     weekday, lead = POLICY_CONFIG["packing"][day]
-    return datetime.combine(monday(week) + timedelta(days=weekday - lead),
-                            POLICY_CONFIG["cutoff"], DUBLIN)
+    hour = POLICY_CONFIG["thursday_cutoff" if day == "thu" and policy_version == "v2" else "cutoff"]
+    return datetime.combine(monday(week) + timedelta(days=weekday - lead), hour, DUBLIN)
 
 
-def effective_week(week, day, received_at):
-    late = local(received_at).astimezone(UTC) > cutoff(week, day).astimezone(UTC)
+def effective_week(week, day, received_at, *, policy_version="v2"):
+    deadline = cutoff(week, day, policy_version=policy_version)
+    late = local(received_at).astimezone(UTC) > deadline.astimezone(UTC)
     return iso_week(monday(week) + timedelta(weeks=int(late)))
 
 
@@ -208,7 +215,8 @@ def swap_replacement(meal, meals):
 def change_plan(kind, customer, subscription=None, named_id=None, *, week=None,
                 day=None, order_date=None, received_at=None, virtual_now=None,
                 tool_can_target=False, next_box_week=None, declared=None, replacement=None,
-                weeks=None, restart_date=None, address=None, permanent=False, meal=None):
+                weeks=None, restart_date=None, address=None, permanent=False, meal=None,
+                policy_version="v2"):
     if kind == "invoice":
         return {"state": "handoff", "route": route(customer, "invoice")}
     if kind not in CHANGES:
@@ -227,7 +235,7 @@ def change_plan(kind, customer, subscription=None, named_id=None, *, week=None,
     week = week or (iso_week(order_date) if order_date else None)
     if not week or day not in POLICY_CONFIG["packing"]:
         return {"state": "question", "reason": "delivery_week_or_day"}
-    target = effective_week(week, day, received_at)
+    target = effective_week(week, day, received_at, policy_version=policy_version)
     plan = {"state": "ready", "week": target, "day": day}
     if kind == "pause":
         plan["until_week"] = pause_until(target, weeks, restart_date)
@@ -247,7 +255,8 @@ def change_plan(kind, customer, subscription=None, named_id=None, *, week=None,
         if known.intersection(a.strip().casefold() for a in declared):
             return {"state": "declined", "reason": "declared_allergen", "week": target}
         tool_can_target = next_box_week == target
-    if not tool_can_target or local(virtual_now).astimezone(UTC) > cutoff(target, day).astimezone(UTC):
+    deadline = cutoff(target, day, policy_version=policy_version)
+    if not tool_can_target or local(virtual_now).astimezone(UTC) > deadline.astimezone(UTC):
         return {**handoff, "reason": "unsafe_target", "week": target}
     if kind == "address":
         return {**plan, "address": address, "follow_up": handoff if permanent else None}
@@ -284,7 +293,8 @@ def item_cents(matches):
 
 
 def complaint_plan(kind, customer, *, safety=False, delivered_at=None, first_received_at=None,
-                   photo=False, credible=False, matches=(), paid_cents=None, problem_free=False):
+                   photo=False, credible=False, matches=(), paid_cents=None, problem_free=False,
+                   policy_version="v2"):
     if safety or kind == "safety":
         return {"state": "handoff", "route": route(customer, "safety"), "amount": 0}
     if problem_free:
@@ -306,7 +316,20 @@ def complaint_plan(kind, customer, *, safety=False, delivered_at=None, first_rec
         return {"state": "handoff", "route": route(customer, "pricing")}
     if verdict != "eligible":
         return {"state": "question", "reason": verdict}
-    return {"state": "eligible", "kind": "credit" if kind == "spoilage" else "refund", "amount": amount}
+    remedy = "refund"
+    if kind == "spoilage":
+        remedy = POLICY_CONFIG["spoilage_remedy"] if policy_version == "v2" else "credit"
+    return {"state": "eligible", "kind": remedy, "amount": amount}
+
+
+def remedy_for_tender(claim_kind, remedy, order, *, policy_version="v2"):
+    tender = order.get("tender")
+    if order.get("mixed_tender") or tender == "mixed":
+        return None
+    gift_card = order.get("gift_card") or tender == "gift_card"
+    if policy_version == "v2" and claim_kind == "spoilage":
+        return None if gift_card or tender not in (None, "", "card") else remedy
+    return "credit" if gift_card else remedy
 
 
 def payment_plan(kind, eligible, remaining, in_flight=0, *, tender="card", card_remaining=None):
@@ -326,10 +349,15 @@ def payment_plan(kind, eligible, remaining, in_flight=0, *, tender="card", card_
     return {"state": "ready" if legs else "resolved", "legs": legs, "reduced_by": eligible - amount}
 
 
-def approval_gates(customer, kind, cents=0):
+def approval_gates(customer, kind, cents=0, *, claim_kind=None, policy_version="v2"):
+    missing = policy_version == "v2" and claim_kind == "missing"
+    needs_aoife = kind == "refund" and (
+        cents > POLICY_CONFIG["missing_item_approval_cents"] if missing
+        else cents >= POLICY_CONFIG["card_approval_cents"]
+    )
     return tuple(POLICY_CONFIG[key] for key, required in (
         ("office", customer.startswith(POLICY_CONFIG["office_prefix"]) and (kind in CHANGES or cents > 0)),
-        ("money", kind == "refund" and cents >= POLICY_CONFIG["card_approval_cents"]),
+        ("money", needs_aoife),
     ) if required)
 
 

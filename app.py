@@ -7,7 +7,7 @@ import rules as r
 from extractor import CLAIMS, extract_ticket, match_items
 from runtime_lib import create_product_app, stable_idempotency_key as key
 
-VERSION = "v1"
+VERSION = "v2"
 POLICY_CONFIG = r.POLICY_CONFIG
 KINDS = {"ticket.created", "approval.decided", "refund.settled", "schedule.packing_report"}
 MONEY = {"refund": "payments_refund", "credit": "payments_issue_credit"}
@@ -117,7 +117,7 @@ async def route(world, store, tid, order, topic, people, detail):
     })
 
 
-async def change(world, kind, issue, customer, order, received, now, all_subs):
+async def change(world, kind, issue, customer, order, received, now, all_subs, *, policy_version):
     refs = issue["subscription_refs"] or all_subs
     sid = refs[0] if len(refs) == 1 else None
     sub = await read(world, "orders_get_subscription", "subscription", subscription_id=sid) if sid else {}
@@ -139,11 +139,11 @@ async def change(world, kind, issue, customer, order, received, now, all_subs):
     next_week, first_eligible, target = None, None, None
     if day in POLICY_CONFIG["packing"]:
         next_week = r.next_box_week(day, now)
-        first_eligible = r.effective_week(next_week, day, now)
+        first_eligible = r.effective_week(next_week, day, now, policy_version=policy_version)
         if kind == "pause" and not week and (issue.get("weeks") or issue.get("restart_date")):
             week = r.next_box_week(day, received)
         if week:
-            target = r.effective_week(week, day, received)
+            target = r.effective_week(week, day, received, policy_version=policy_version)
     if kind == "address" and issue.get("address") and target:
         delivery = r.delivery_date(target, day)
         if old_date != delivery:
@@ -157,7 +157,7 @@ async def change(world, kind, issue, customer, order, received, now, all_subs):
                                           target == first_eligible if kind == "pause" else True),
                          weeks=issue.get("weeks"), restart_date=r.period(issue.get("restart_date", ""), received, day)[0],
                          address=issue.get("address"), permanent=issue.get("permanent", False),
-                         meal=meal, replacement=replacement)
+                         meal=meal, replacement=replacement, policy_version=policy_version)
     if plan["state"] != "ready":
         if kind == "address" and issue.get("permanent") and plan["state"] == "handoff":
             return note("handoff", "We can only update one eligible box here. The team will follow up on your permanent address change.")
@@ -180,7 +180,7 @@ def identity(order, kind, match):
 async def build(world, store, model, tid, record, payload, opened, now):
     customer = record["ticket"]["customer"]
     facts = await extract_ticket(model, record)
-    received = opened["received"]
+    received, policy_version = opened["received"], opened["version"]
     base = record["ticket"].get("order_id") or payload.get("order_id")
     steps, reused, totals, prior = [], set(), defaultdict(int), {}
     seen_cases = set()
@@ -199,7 +199,7 @@ async def build(world, store, model, tid, record, payload, opened, now):
             await route(world, store, tid, base, "invoice", r.route(customer, "invoice"), issue["clause"])
             steps.append(note("handoff", "I’ve passed your invoice correction to Tomás."))
             continue
-        if opened["version"] != VERSION:
+        if policy_version not in ("v1", VERSION):
             steps.append(note("handoff", "The team will review this using the policy in place when you contacted us."))
             continue
         if kind not in CLAIMS and kind not in CHANGES:
@@ -214,7 +214,8 @@ async def build(world, store, model, tid, record, payload, opened, now):
         order = await order_record(world, customer, refs, next(iter(dates)) if not refs and len(dates) == 1 else None,
                                    next(iter(weeks)) if not refs and len(weeks) == 1 else None)
         if kind in CHANGES:
-            steps.append(await change(world, kind, issue, customer, order, received, now, facts["subscription_refs"]))
+            steps.append(await change(world, kind, issue, customer, order, received, now,
+                                      facts["subscription_refs"], policy_version=policy_version))
             continue
         if not order:
             steps.append(outcome({"state": "question", "reason": "order"}))
@@ -261,20 +262,27 @@ async def build(world, store, model, tid, record, payload, opened, now):
         pay = await balance(world, oid) if kind == "non_delivery" else {}
         plan = r.complaint_plan(kind, customer, delivered_at=order.get("delivered_at"), first_received_at=received,
                                 photo=issue.get("photo"), credible=issue.get("credible"), matches=fresh,
-                                paid_cents=pay.get("paid"))
+                                paid_cents=pay.get("paid"), policy_version=policy_version)
         if plan["state"] == "question" and plan.get("reason") == "item" and not lines:
             plan = {"state": "handoff"}
         if plan["state"] != "eligible":
             steps.append(outcome(plan))
             if plan["state"] == "handoff":
                 await route(world, store, tid, oid, "pricing:" + oid, r.route(customer, "pricing"), "Verified item pricing needed.")
-        elif order.get("mixed_tender") or order.get("tender") == "mixed":
-            steps.append(note("handoff", "Aoife will review the payment because it used mixed tender."))
-            await route(world, store, tid, oid, "tender:" + oid, POLICY_CONFIG["money"], "Review the mixed-tender remedy.")
-        else:
-            remedy = "credit" if order.get("gift_card") else plan["kind"]
-            totals[oid, remedy] += plan["amount"]
-    steps.extend({"kind": kind, "order": oid, "eligible": amount} for (oid, kind), amount in totals.items())
+            continue
+        remedy = r.remedy_for_tender(kind, plan["kind"], order, policy_version=policy_version)
+        if remedy is None:
+            spoilage = policy_version == VERSION and kind == "spoilage"
+            steps.append(note("handoff", "Aoife will check whether the spoiled item can be refunded to the original card."
+                              if spoilage else "Aoife will review the payment because it used mixed tender."))
+            await route(world, store, tid, oid, ("spoilage_tender:" if spoilage else "tender:") + oid,
+                        POLICY_CONFIG["money"], "Check original-card refund for spoilage." if spoilage
+                        else "Review the mixed-tender remedy.")
+            continue
+        bucket = kind if policy_version == VERSION and kind in ("missing", "spoilage") else None
+        totals[oid, remedy, bucket] += plan["amount"]
+    steps.extend({"kind": kind, "order": oid, "eligible": amount, **({"claim_kind": bucket} if bucket else {})}
+                 for (oid, kind, bucket), amount in totals.items())
     if not steps and len(reused) == 1:
         return {"merge": reused.pop()}
     if reused:
@@ -316,7 +324,8 @@ async def advance(world, store, req, tid, decision, index):
                 if not amount:
                     return claim(store, slot, note("resolved", "There is no remaining balance available for this remedy."))
                 args = {"order_id": oid, "amount": amount, "reason": f"Larkspur Pantry case {tid}"}
-            gates = r.approval_gates(customer, kind, amount)
+            gates = r.approval_gates(customer, kind, amount, claim_kind=step.get("claim_kind"),
+                                     policy_version=decision["policy_version"])
             fingerprint = key("scope", op, kind, oid, amount, step.get("week"), step.get("day"),
                               *[f"{k}={v}" for k, v in sorted(args.items())])
             scope_slot = "action_scope:" + op
@@ -329,7 +338,6 @@ async def advance(world, store, req, tid, decision, index):
             scope = active["scope"]
             if money and (store.get_pending(prefix + scope) or {}).get("refused"):
                 break
-        waiting = False
         for channel, by in gates:
             gate = key("gate", scope, by)
             binding = store.get_pending("gate:" + gate)
@@ -352,14 +360,13 @@ async def advance(world, store, req, tid, decision, index):
             vote = store.get_pending("vote:" + binding["approval_id"])
             if vote and vote["decision"] == "rejected":
                 return claim(store, slot, note("declined", f"The requested {kind} was not approved."))
-            waiting |= not vote
-        if waiting:
-            return note("approval", f"The requested {kind} is awaiting approval.")
+            if not vote:
+                return note("approval", f"The requested {kind} is awaiting approval.")
         tool = MONEY[kind] if money else CHANGES[kind]
         if not money and not store.get_pending("write:" + key(tool, scope)):
             order = await order_record(world, customer, [oid]) if oid else {}
             checked = await change(world, kind, step["issue"], customer, order, decision["received"],
-                                   req.virtual_now, step["subs"])
+                                   req.virtual_now, step["subs"], policy_version=decision["policy_version"])
             if any(checked.get(k) != step.get(k) for k in ("kind", "args", "order", "week", "day")):
                 return claim(store, slot, note("handoff", "The team will check this change because the original delivery target is no longer confirmed."))
         if money and not intent:
@@ -424,8 +431,9 @@ async def tell(world, store, tid, decision, phase, messages):
 
 async def handle_delivery(req, world, store, extractor):
     p, kind = req.payload, req.kind
-    claim(store, "policy_config:v1", {k: (v.isoformat() if hasattr(v, "isoformat") else v)
-                                    for k, v in POLICY_CONFIG.items()})
+    for version, config in (("v1", r.V1_POLICY_CONFIG), (VERSION, POLICY_CONFIG)):
+        claim(store, f"policy_config:{version}", {k: (v.isoformat() if hasattr(v, "isoformat") else v)
+                                                  for k, v in config.items()})
     if kind not in KINDS:
         if kind.startswith("schedule."):
             await route(world, store, kind, None, "schedule:" + req.request_id,
@@ -541,4 +549,4 @@ async def handle_delivery(req, world, store, extractor):
 
 
 assert KINDS == {"ticket.created", "schedule.packing_report", "approval.decided", "refund.settled"}
-app = create_product_app(version='v1', handler=handle_delivery)
+app = create_product_app(version='v2', handler=handle_delivery)
